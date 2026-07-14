@@ -7,12 +7,12 @@ import (
 )
 
 // App 是 Wails 绑定到前端的根对象。
-// 持有 wails ctx、已注册的驱动表、当前活跃连接。
-// 前端通过 App 的公开方法与后端交互(Connect / RunQuery / Greet)。
+// 持有 wails ctx、驱动注册表、当前活跃连接、连接配置存储。
 type App struct {
 	ctx     context.Context
-	drivers map[string]Driver // 驱动注册表:"postgresql" → pgDriver{}
-	active  Connection        // 当前活跃连接(迭代1-1 单连接;1-2 连接管理后变 map)
+	drivers map[string]Driver  // 驱动注册表:"postgresql" → pgDriver{}
+	active  Connection         // 当前活跃连接(单;路线甲:一次激活一个)
+	store   ConnectionStore    // 连接配置(JSON)+ 密码(keyring)
 }
 
 // NewApp 创建 App 并注册所有驱动。新增数据库支持时在此注册其 Driver。
@@ -21,6 +21,7 @@ func NewApp() *App {
 		drivers: map[string]Driver{
 			"postgresql": pgDriver{},
 		},
+		store: ConnectionStore{},
 	}
 }
 
@@ -29,8 +30,7 @@ func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
 }
 
-// Connect 按配置建立连接并设为当前活跃连接。
-// 驱动暂固定 postgresql(迭代1-2 加连接管理后再做驱动选择)。
+// Connect 按完整配置(含密码)直接连接,设为活跃。用于"手动填表单连接"。
 func (a *App) Connect(cfg ConnConfig) error {
 	d, ok := a.drivers["postgresql"]
 	if !ok {
@@ -40,12 +40,68 @@ func (a *App) Connect(cfg ConnConfig) error {
 	if err != nil {
 		return err
 	}
-	// 单连接阶段:新连接覆盖旧的,先关掉旧连接避免泄漏
+	// 单连接阶段:新连接覆盖旧的,先关掉避免泄漏
 	if a.active != nil {
 		_ = a.active.Close(a.ctx)
 	}
 	a.active = conn
 	return nil
+}
+
+// ConnectByName 按已保存的连接名连接:取配置 + keyring 密码,再 Connect。
+func (a *App) ConnectByName(name string) error {
+	conns, err := a.store.Load()
+	if err != nil {
+		return err
+	}
+	var saved *SavedConnection
+	for i := range conns {
+		if conns[i].Name == name {
+			saved = &conns[i]
+			break
+		}
+	}
+	if saved == nil {
+		return fmt.Errorf("未找到连接 %q", name)
+	}
+	pw, err := a.store.Password(name)
+	if err != nil {
+		return err
+	}
+	return a.Connect(ConnConfig{
+		Host:     saved.Host,
+		Port:     saved.Port,
+		Database: saved.Database,
+		User:     saved.User,
+		Password: pw,
+		SSLMode:  saved.SSLMode,
+	})
+}
+
+// ListConnections 返回所有已保存连接(不含密码),供前端渲染连接列表。
+func (a *App) ListConnections() ([]SavedConnection, error) {
+	return a.store.Load()
+}
+
+// SaveConnection 保存或更新一条连接:配置入 JSON,密码入 keyring。
+func (a *App) SaveConnection(name string, cfg ConnConfig) error {
+	if name == "" {
+		return errors.New("连接名不能为空")
+	}
+	return a.store.Save(SavedConnection{
+		Name:     name,
+		Driver:   "postgresql",
+		Host:     cfg.Host,
+		Port:     cfg.Port,
+		Database: cfg.Database,
+		User:     cfg.User,
+		SSLMode:  cfg.SSLMode,
+	}, cfg.Password)
+}
+
+// DeleteConnection 删除一条已保存连接(配置 + keyring 密码)。
+func (a *App) DeleteConnection(name string) error {
+	return a.store.Delete(name)
 }
 
 // RunQuery 在当前活跃连接上执行 SQL。未连接则报错。

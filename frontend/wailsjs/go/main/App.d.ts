@@ -4,6 +4,14 @@ import {main} from '../models';
 
 export function Connect(arg1:main.ConnConfig):Promise<void>;
 
+export function ConnectByName(arg1:string):Promise<void>;
+
+export function DeleteConnection(arg1:string):Promise<void>;
+
 export function Greet(arg1:string):Promise<string>;
 
+export function ListConnections():Promise<Array<main.SavedConnection>>;
+
 export function RunQuery(arg1:string):Promise<main.QueryResult>;
+
+export function SaveConnection(arg1:string,arg2:main.ConnConfig):Promise<void>;

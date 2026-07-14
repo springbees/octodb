@@ -6,10 +6,26 @@ export function Connect(arg1) {
   return window['go']['main']['App']['Connect'](arg1);
 }
 
+export function ConnectByName(arg1) {
+  return window['go']['main']['App']['ConnectByName'](arg1);
+}
+
+export function DeleteConnection(arg1) {
+  return window['go']['main']['App']['DeleteConnection'](arg1);
+}
+
 export function Greet(arg1) {
   return window['go']['main']['App']['Greet'](arg1);
 }
 
+export function ListConnections() {
+  return window['go']['main']['App']['ListConnections']();
+}
+
 export function RunQuery(arg1) {
   return window['go']['main']['App']['RunQuery'](arg1);
+}
+
+export function SaveConnection(arg1, arg2) {
+  return window['go']['main']['App']['SaveConnection'](arg1, arg2);
 }
