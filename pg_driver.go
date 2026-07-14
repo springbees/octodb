@@ -76,11 +76,68 @@ func (c *pgConn) RunQuery(ctx context.Context, sql string) (QueryResult, error) 
 	}, nil
 }
 
-// introspection 方法:迭代1-1 留桩,迭代1-3(Task #7)查 information_schema 实现。
-func (c *pgConn) ListSchemas(ctx context.Context) ([]Schema, error)               { return nil, ErrNotImplemented }
-func (c *pgConn) ListTables(ctx context.Context, schema string) ([]Table, error)  { return nil, ErrNotImplemented }
+// ListSchemas 列出用户 schema,过滤系统 schema(pg_catalog / information_schema / pg_toast*)。
+func (c *pgConn) ListSchemas(ctx context.Context) ([]Schema, error) {
+	rows, err := c.conn.Query(ctx, `
+		SELECT schema_name FROM information_schema.schemata
+		WHERE schema_name NOT IN ('pg_catalog', 'information_schema')
+		  AND schema_name NOT LIKE 'pg_toast%'
+		ORDER BY schema_name`)
+	if err != nil {
+		return nil, fmt.Errorf("查询 schema 失败: %w", err)
+	}
+	defer rows.Close()
+	var out []Schema
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		out = append(out, Schema{Name: name})
+	}
+	return out, rows.Err()
+}
+
+// ListTables 列出某 schema 下的表和视图(table_type: BASE TABLE / VIEW)。
+func (c *pgConn) ListTables(ctx context.Context, schema string) ([]Table, error) {
+	rows, err := c.conn.Query(ctx, `
+		SELECT table_name, table_type FROM information_schema.tables
+		WHERE table_schema = $1
+		ORDER BY table_name`, schema)
+	if err != nil {
+		return nil, fmt.Errorf("查询表失败: %w", err)
+	}
+	defer rows.Close()
+	var out []Table
+	for rows.Next() {
+		var t Table
+		if err := rows.Scan(&t.Name, &t.Type); err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+// DescribeTable 列出某表的列(名、数据类型、是否可空),按定义顺序(ordinal_position)。
 func (c *pgConn) DescribeTable(ctx context.Context, schema, table string) ([]Column, error) {
-	return nil, ErrNotImplemented
+	rows, err := c.conn.Query(ctx, `
+		SELECT column_name, data_type, is_nullable FROM information_schema.columns
+		WHERE table_schema = $1 AND table_name = $2
+		ORDER BY ordinal_position`, schema, table)
+	if err != nil {
+		return nil, fmt.Errorf("查询列失败: %w", err)
+	}
+	defer rows.Close()
+	var out []Column
+	for rows.Next() {
+		var name, dataType, nullable string
+		if err := rows.Scan(&name, &dataType, &nullable); err != nil {
+			return nil, err
+		}
+		out = append(out, Column{Name: name, DataType: dataType, Nullable: nullable == "YES"})
+	}
+	return out, rows.Err()
 }
 
 // Close 关闭底层连接。

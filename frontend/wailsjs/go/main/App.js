@@ -14,12 +14,24 @@ export function DeleteConnection(arg1) {
   return window['go']['main']['App']['DeleteConnection'](arg1);
 }
 
+export function DescribeTable(arg1, arg2) {
+  return window['go']['main']['App']['DescribeTable'](arg1, arg2);
+}
+
 export function Greet(arg1) {
   return window['go']['main']['App']['Greet'](arg1);
 }
 
 export function ListConnections() {
   return window['go']['main']['App']['ListConnections']();
+}
+
+export function ListSchemas() {
+  return window['go']['main']['App']['ListSchemas']();
+}
+
+export function ListTables(arg1) {
+  return window['go']['main']['App']['ListTables'](arg1);
 }
 
 export function RunQuery(arg1) {

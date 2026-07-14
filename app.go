@@ -112,6 +112,30 @@ func (a *App) RunQuery(sqlText string) (QueryResult, error) {
 	return a.active.RunQuery(a.ctx, sqlText)
 }
 
+// ListSchemas 列出当前连接的用户 schema。
+func (a *App) ListSchemas() ([]Schema, error) {
+	if a.active == nil {
+		return nil, errors.New("尚未连接,请先 Connect")
+	}
+	return a.active.ListSchemas(a.ctx)
+}
+
+// ListTables 列出某 schema 下的表/视图。
+func (a *App) ListTables(schema string) ([]Table, error) {
+	if a.active == nil {
+		return nil, errors.New("尚未连接,请先 Connect")
+	}
+	return a.active.ListTables(a.ctx, schema)
+}
+
+// DescribeTable 列出某表的列。
+func (a *App) DescribeTable(schema, table string) ([]Column, error) {
+	if a.active == nil {
+		return nil, errors.New("尚未连接,请先 Connect")
+	}
+	return a.active.DescribeTable(a.ctx, schema, table)
+}
+
 // Greet Wails 模板遗留 demo,保留以免破坏现有绑定。
 func (a *App) Greet(name string) string {
 	return fmt.Sprintf("Hello %s, It's show time!", name)

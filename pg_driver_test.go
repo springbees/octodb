@@ -7,28 +7,32 @@ import (
 	"testing"
 )
 
-// TestPGDriverSmoke 集成测试:连真实 PostgreSQL,验证 Driver/Connection 重构后
-// Connect → RunQuery 这条链路能跑通。
-// 凭证从环境变量读,绝不硬编码;未设 OCTODB_PG_HOST 则跳过(避免 CI/无库环境失败)。
-func TestPGDriverSmoke(t *testing.T) {
-	host := os.Getenv("OCTODB_PG_HOST")
-	if host == "" {
-		t.Skip("OCTODB_PG_HOST 未设置,跳过集成测试")
-	}
-
-	cfg := ConnConfig{
-		Host:     host,
+// testCfg 从 OCTODB_PG_* 构建连接配置(集成测试共用)。
+func testCfg(t *testing.T) ConnConfig {
+	t.Helper()
+	return ConnConfig{
+		Host:     os.Getenv("OCTODB_PG_HOST"),
 		Port:     envInt("OCTODB_PG_PORT", 5432),
 		Database: envStr("OCTODB_PG_DB", "postgres"),
-		User:     envStr("OCTODB_PG_USER", "postgres"),
+		User:     os.Getenv("OCTODB_PG_USER"),
 		Password: os.Getenv("OCTODB_PG_PASSWORD"),
 		SSLMode:  envStr("OCTODB_PG_SSL", "disable"),
 	}
+}
 
-	d := pgDriver{}
+// skipIfNoPG 无 OCTODB_PG_HOST 则跳过(避免无库环境失败)。
+func skipIfNoPG(t *testing.T) {
+	t.Helper()
+	if os.Getenv("OCTODB_PG_HOST") == "" {
+		t.Skip("OCTODB_PG_HOST 未设置,跳过集成测试")
+	}
+}
+
+// TestPGDriverSmoke 连真 PG 跑 SELECT version(),验证 Connect → RunQuery 链路。
+func TestPGDriverSmoke(t *testing.T) {
+	skipIfNoPG(t)
 	ctx := context.Background()
-
-	conn, err := d.Connect(ctx, cfg)
+	conn, err := pgDriver{}.Connect(ctx, testCfg(t))
 	if err != nil {
 		t.Fatalf("Connect 失败: %v", err)
 	}
@@ -42,6 +46,52 @@ func TestPGDriverSmoke(t *testing.T) {
 		t.Fatalf("期望至少 1 行,实际 %d", res.Count)
 	}
 	t.Logf("version=%v (耗时 %s)", res.Rows[0], res.Elapsed)
+}
+
+// TestPGIntrospection 连真 PG 验证 ListSchemas/ListTables/DescribeTable。
+func TestPGIntrospection(t *testing.T) {
+	skipIfNoPG(t)
+	ctx := context.Background()
+	conn, err := pgDriver{}.Connect(ctx, testCfg(t))
+	if err != nil {
+		t.Fatalf("Connect 失败: %v", err)
+	}
+	defer conn.Close(ctx)
+
+	// ListSchemas 非空,且不含系统 schema
+	schemas, err := conn.ListSchemas(ctx)
+	if err != nil {
+		t.Fatalf("ListSchemas: %v", err)
+	}
+	if len(schemas) == 0 {
+		t.Fatal("ListSchemas 应返回至少一个 schema")
+	}
+	t.Logf("schemas=%d 首个=%s", len(schemas), schemas[0].Name)
+	for _, s := range schemas {
+		if s.Name == "pg_catalog" || s.Name == "information_schema" {
+			t.Errorf("ListSchemas 不应含系统 schema %s", s.Name)
+		}
+	}
+
+	// ListTables 取首个 schema
+	schema := schemas[0].Name
+	tables, err := conn.ListTables(ctx, schema)
+	if err != nil {
+		t.Fatalf("ListTables(%s): %v", schema, err)
+	}
+	t.Logf("%s: %d 张表", schema, len(tables))
+
+	// 若有表,DescribeTable 首张应返回列
+	if len(tables) > 0 {
+		cols, err := conn.DescribeTable(ctx, schema, tables[0].Name)
+		if err != nil {
+			t.Fatalf("DescribeTable(%s.%s): %v", schema, tables[0].Name, err)
+		}
+		if len(cols) == 0 {
+			t.Errorf("DescribeTable(%s.%s) 应有列", schema, tables[0].Name)
+		}
+		t.Logf("%s.%s: %d 列 首列=%s(%s)", schema, tables[0].Name, len(cols), cols[0].Name, cols[0].DataType)
+	}
 }
 
 func envStr(key, def string) string {

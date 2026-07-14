@@ -1,5 +1,21 @@
 export namespace main {
 	
+	export class Column {
+	    name: string;
+	    dataType: string;
+	    nullable: boolean;
+	
+	    static createFrom(source: any = {}) {
+	        return new Column(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.name = source["name"];
+	        this.dataType = source["dataType"];
+	        this.nullable = source["nullable"];
+	    }
+	}
 	export class ConnConfig {
 	    host: string;
 	    port: number;
@@ -62,6 +78,32 @@ export namespace main {
 	        this.database = source["database"];
 	        this.user = source["user"];
 	        this.sslMode = source["sslMode"];
+	    }
+	}
+	export class Schema {
+	    name: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new Schema(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.name = source["name"];
+	    }
+	}
+	export class Table {
+	    name: string;
+	    type: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new Table(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.name = source["name"];
+	        this.type = source["type"];
 	    }
 	}
 

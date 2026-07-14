@@ -8,9 +8,15 @@ export function ConnectByName(arg1:string):Promise<void>;
 
 export function DeleteConnection(arg1:string):Promise<void>;
 
+export function DescribeTable(arg1:string,arg2:string):Promise<Array<main.Column>>;
+
 export function Greet(arg1:string):Promise<string>;
 
 export function ListConnections():Promise<Array<main.SavedConnection>>;
+
+export function ListSchemas():Promise<Array<main.Schema>>;
+
+export function ListTables(arg1:string):Promise<Array<main.Table>>;
 
 export function RunQuery(arg1:string):Promise<main.QueryResult>;
 
