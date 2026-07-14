@@ -2,6 +2,9 @@ build/bin
 node_modules
 frontend/dist
 
+# Go 构建产物(go build 在仓库根生成的二进制)
+/octodb
+
 # IDE / OS 杂项
 .idea/
 .DS_Store

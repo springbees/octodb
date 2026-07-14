@@ -1,7 +1,7 @@
 <script lang="ts">
-  import { RunQuery } from '../wailsjs/go/main/App.js'
+  import { Connect, RunQuery } from '../wailsjs/go/main/App.js'
 
-  // 连接参数:用中性占位符,真实连接信息(尤其密码)运行时输入,不入源码。
+  // 连接参数:中性占位符,真实信息(尤其密码)运行时输入,不入源码
   let host = 'localhost'
   let port = '5432'
   let database = 'postgres'
@@ -9,44 +9,50 @@
   let password = ''
   let sslMode = 'disable'
 
-  // 默认只读元数据查询——PoC 只验证读取链路,不碰写操作
+  // 默认只读元数据查询——只验证读取链路,不碰写操作
   let sql = 'SELECT version();'
 
-  let loading = false
+  let connected = false
+  let connecting = false
+  let running = false
   let result: any = null // QueryResult
   let errorMsg = ''
+  let statusMsg = ''
 
+  // 建立连接:成功后置 connected,后续 RunQuery 复用同一条连接(后端 App.active)
+  async function connect(): Promise<void> {
+    connecting = true
+    errorMsg = ''
+    statusMsg = ''
+    try {
+      await Connect({ host, port: Number(port), database, user, password, sslMode })
+      connected = true
+      statusMsg = `已连接 ${user}@${host}:${port}/${database}`
+    } catch (e: any) {
+      connected = false
+      errorMsg = String(e?.message ?? e)
+    } finally {
+      connecting = false
+    }
+  }
+
+  // 执行查询:错误经 Wails 转成 reject,这里 catch
   async function run(): Promise<void> {
-    loading = true
+    running = true
     errorMsg = ''
     result = null
     try {
-      const res = await RunQuery(
-        {
-          host,
-          port: Number(port),
-          database,
-          user,
-          password,
-          sslMode,
-        },
-        sql
-      )
-      if (res && res.error) {
-        errorMsg = res.error
-      } else {
-        result = res
-      }
+      result = await RunQuery(sql)
     } catch (e: any) {
-      errorMsg = String(e)
+      errorMsg = String(e?.message ?? e)
     } finally {
-      loading = false
+      running = false
     }
   }
 </script>
 
 <main>
-  <h1>octodb · PostgreSQL PoC <span class="tag">只读</span></h1>
+  <h1>octodb · PostgreSQL <span class="tag">只读</span></h1>
 
   <section class="conn">
     <label class="field">Host<input bind:value={host} /></label>
@@ -57,18 +63,26 @@
       <input type="password" bind:value={password} placeholder="运行时粘贴,不入源码" />
     </label>
     <label class="field">SSLMode<input bind:value={sslMode} /></label>
+    <div class="conn-action">
+      <button class="btn" on:click={connect} disabled={connecting}>
+        {connecting ? '连接中…' : connected ? '重连' : 'Connect'}
+      </button>
+    </div>
   </section>
 
-  <section class="sql">
-    <textarea bind:value={sql} rows="3"></textarea>
-    <button class="btn" on:click={run} disabled={loading}>
-      {loading ? '执行中…' : 'Run'}
-    </button>
-  </section>
-
+  {#if statusMsg}
+    <div class="status">✅ {statusMsg}</div>
+  {/if}
   {#if errorMsg}
     <div class="error">❌ {errorMsg}</div>
   {/if}
+
+  <section class="sql">
+    <textarea bind:value={sql} rows="3"></textarea>
+    <button class="btn" on:click={run} disabled={!connected || running}>
+      {running ? '执行中…' : 'Run'}
+    </button>
+  </section>
 
   {#if result}
     <div class="meta">{result.count} 行 · 耗时 {result.elapsed}</div>
@@ -110,6 +124,7 @@
     width: 100%; box-sizing: border-box; padding: 5px 8px;
     border: 1px solid #d1d5db; border-radius: 4px; font-size: 13px; color: #222;
   }
+  .conn-action { display: flex; align-items: flex-end; }
   .sql { margin-bottom: 16px; }
   .sql textarea {
     width: 100%; box-sizing: border-box; padding: 8px;
@@ -120,6 +135,10 @@
     background: #2563eb; color: #fff; font-size: 13px; cursor: pointer;
   }
   .btn:disabled { background: #9ca3af; cursor: default; }
+  .status {
+    padding: 8px 12px; background: #ecfdf5; color: #065f46;
+    border: 1px solid #a7f3d0; border-radius: 4px; font-size: 12px; margin-bottom: 12px;
+  }
   .error {
     padding: 8px 12px; background: #fef2f2; color: #b91c1c;
     border: 1px solid #fecaca; border-radius: 4px; font-family: monospace; font-size: 12px;

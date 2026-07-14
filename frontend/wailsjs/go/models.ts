@@ -27,7 +27,6 @@ export namespace main {
 	    rows: any[][];
 	    count: number;
 	    elapsed: string;
-	    error?: string;
 	
 	    static createFrom(source: any = {}) {
 	        return new QueryResult(source);
@@ -39,7 +38,6 @@ export namespace main {
 	        this.rows = source["rows"];
 	        this.count = source["count"];
 	        this.elapsed = source["elapsed"];
-	        this.error = source["error"];
 	    }
 	}
 
