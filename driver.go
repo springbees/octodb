@@ -64,5 +64,7 @@ type Connection interface {
 	ListTables(ctx context.Context, schema string) ([]Table, error)
 	DescribeTable(ctx context.Context, schema, table string) ([]Column, error)
 	RunQuery(ctx context.Context, sql string) (QueryResult, error)
+	// TableData 分页查看表数据(LIMIT/OFFSET,offset 从 0 起)。
+	TableData(ctx context.Context, schema, table string, offset, limit int) (QueryResult, error)
 	Close(ctx context.Context) error
 }

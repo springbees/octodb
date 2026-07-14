@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -37,7 +38,7 @@ type pgConn struct {
 	conn *pgx.Conn
 }
 
-// RunQuery 执行一条 SQL,返回列与行。供前端"查看数据"和后续 SQL 编辑器复用。
+// RunQuery 执行一条 SQL,返回列与行。供前端"查看数据"和 SQL 编辑器复用。
 // 注意:[]byte(bytea) 会被 JSON 编码成 base64,是已知简化。
 func (c *pgConn) RunQuery(ctx context.Context, sql string) (QueryResult, error) {
 	start := time.Now()
@@ -48,14 +49,12 @@ func (c *pgConn) RunQuery(ctx context.Context, sql string) (QueryResult, error) 
 	}
 	defer rows.Close()
 
-	// 取列名
 	fields := rows.FieldDescriptions()
 	cols := make([]string, len(fields))
 	for i, f := range fields {
 		cols[i] = f.Name
 	}
 
-	// 取所有行
 	data := [][]interface{}{}
 	for rows.Next() {
 		vals, err := rows.Values()
@@ -138,6 +137,18 @@ func (c *pgConn) DescribeTable(ctx context.Context, schema, table string) ([]Col
 		out = append(out, Column{Name: name, DataType: dataType, Nullable: nullable == "YES"})
 	}
 	return out, rows.Err()
+}
+
+// TableData 分页查看表数据(LIMIT/OFFSET)。表/Schema 名做标识符转义防注入。
+func (c *pgConn) TableData(ctx context.Context, schema, table string, offset, limit int) (QueryResult, error) {
+	q := fmt.Sprintf("SELECT * FROM %s.%s LIMIT %d OFFSET %d",
+		quoteIdent(schema), quoteIdent(table), limit, offset)
+	return c.RunQuery(ctx, q)
+}
+
+// quoteIdent PG 标识符转义:双引号包裹,内部双引号转义为两个。
+func quoteIdent(s string) string {
+	return `"` + strings.ReplaceAll(s, `"`, `""`) + `"`
 }
 
 // Close 关闭底层连接。

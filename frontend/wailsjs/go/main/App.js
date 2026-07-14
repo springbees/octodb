@@ -41,3 +41,7 @@ export function RunQuery(arg1) {
 export function SaveConnection(arg1, arg2) {
   return window['go']['main']['App']['SaveConnection'](arg1, arg2);
 }
+
+export function TableData(arg1, arg2, arg3, arg4) {
+  return window['go']['main']['App']['TableData'](arg1, arg2, arg3, arg4);
+}

@@ -10,6 +10,7 @@
     ListTables,
     RunQuery,
     SaveConnection,
+    TableData,
   } from '../wailsjs/go/main/App.js'
 
   // 连接表单:占位符,真实信息(尤其密码)运行时输入,不入源码
@@ -39,6 +40,10 @@
   let tablesBySchema: Record<string, any[]> = {}
   let expandedTables = new Set<string>()
   let columnsByKey: Record<string, any[]> = {}
+
+  // 数据查看(分页):点表名查看数据,OFFSET/LIMIT 翻页
+  const PAGE = 50
+  let currentTable: { schema: string; table: string; offset: number } | null = null
 
   onMount(loadConnections)
 
@@ -176,6 +181,7 @@
   }
 
   async function run() {
+    currentTable = null
     running = true
     errorMsg = ''
     result = null
@@ -186,6 +192,37 @@
     } finally {
       running = false
     }
+  }
+
+  async function viewTable(schema: string, table: string) {
+    currentTable = { schema, table, offset: 0 }
+    await loadPage()
+  }
+
+  async function loadPage() {
+    if (!currentTable) return
+    running = true
+    errorMsg = ''
+    result = null
+    try {
+      result = await TableData(currentTable.schema, currentTable.table, currentTable.offset, PAGE)
+    } catch (e: any) {
+      errorMsg = String(e?.message ?? e)
+    } finally {
+      running = false
+    }
+  }
+
+  async function prevPage() {
+    if (!currentTable || currentTable.offset === 0) return
+    currentTable = { ...currentTable, offset: currentTable.offset - PAGE }
+    await loadPage()
+  }
+
+  async function nextPage() {
+    if (!currentTable) return
+    currentTable = { ...currentTable, offset: currentTable.offset + PAGE }
+    await loadPage()
   }
 </script>
 
@@ -220,10 +257,15 @@
                 {#each tablesBySchema[s.name] as t}
                   {@const tkey = `${s.name}.${t.name}`}
                   <li>
-                    <button class="node" on:click={() => toggleTable(s.name, t.name)}>
-                      <span class="caret">{expandedTables.has(tkey) ? '▼' : '▶'}</span>{t.name}
-                      {#if t.type === 'VIEW'}<span class="muted">view</span>{/if}
-                    </button>
+                    <div class="trow">
+                      <button class="caret-btn" on:click={() => toggleTable(s.name, t.name)} title="展开列">
+                        {expandedTables.has(tkey) ? '▼' : '▶'}
+                      </button>
+                      <button class="node tname" on:click={() => viewTable(s.name, t.name)} title="查看数据">
+                        {t.name}
+                        {#if t.type === 'VIEW'}<span class="muted">view</span>{/if}
+                      </button>
+                    </div>
                     {#if expandedTables.has(tkey) && columnsByKey[tkey]}
                       <ul>
                         {#each columnsByKey[tkey] as col}
@@ -277,7 +319,16 @@
     </section>
 
     {#if result}
-      <div class="meta">{result.count} 行 · 耗时 {result.elapsed}</div>
+      <div class="meta">
+        {#if currentTable}{currentTable.schema}.{currentTable.table} · {/if}{result.count} 行 · 耗时 {result.elapsed}
+        {#if currentTable}
+          <span class="pager">
+            <button class="btn-sm" on:click={prevPage} disabled={currentTable.offset === 0 || running}>上一页</button>
+            第 {currentTable.offset / PAGE + 1} 页
+            <button class="btn-sm" on:click={nextPage} disabled={result.count < PAGE || running}>下一页</button>
+          </span>
+        {/if}
+      </div>
       <table>
         <thead>
           <tr>{#each result.columns as c}<th>{c}</th>{/each}</tr>
@@ -337,7 +388,14 @@
   }
   .node:hover { background: #f3f4f6; }
   .node:disabled { color: #9ca3af; cursor: default; }
+  .tname:hover { color: #2563eb; }
   .caret { width: 10px; color: #9ca3af; font-size: 9px; }
+  .caret-btn {
+    background: none; border: none; cursor: pointer; color: #9ca3af;
+    font-size: 9px; padding: 3px 2px; width: 14px;
+  }
+  .caret-btn:hover { color: #374151; }
+  .trow { display: flex; align-items: center; }
   .col {
     display: flex; gap: 6px; padding: 2px 4px 2px 28px;
     font-size: 12px; color: #6b7280;
@@ -376,6 +434,12 @@
   }
   .btn:disabled { background: #9ca3af; cursor: default; }
   .btn-sec { background: #6b7280; }
+  .btn-sm {
+    padding: 2px 8px; border: 1px solid #d1d5db; border-radius: 3px;
+    background: #fff; color: #374151; font-size: 11px; cursor: pointer; margin: 0 4px;
+  }
+  .btn-sm:disabled { color: #9ca3af; cursor: default; }
+  .pager { margin-left: 8px; }
   .status {
     padding: 8px 12px; background: #ecfdf5; color: #065f46;
     border: 1px solid #a7f3d0; border-radius: 4px; font-size: 12px; margin-bottom: 12px;

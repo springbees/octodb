@@ -21,3 +21,5 @@ export function ListTables(arg1:string):Promise<Array<main.Table>>;
 export function RunQuery(arg1:string):Promise<main.QueryResult>;
 
 export function SaveConnection(arg1:string,arg2:main.ConnConfig):Promise<void>;
+
+export function TableData(arg1:string,arg2:string,arg3:number,arg4:number):Promise<main.QueryResult>;

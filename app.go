@@ -136,6 +136,14 @@ func (a *App) DescribeTable(schema, table string) ([]Column, error) {
 	return a.active.DescribeTable(a.ctx, schema, table)
 }
 
+// TableData 分页查看某表数据(offset 从 0 起)。
+func (a *App) TableData(schema, table string, offset, limit int) (QueryResult, error) {
+	if a.active == nil {
+		return QueryResult{}, errors.New("尚未连接,请先 Connect")
+	}
+	return a.active.TableData(a.ctx, schema, table, offset, limit)
+}
+
 // Greet Wails 模板遗留 demo,保留以免破坏现有绑定。
 func (a *App) Greet(name string) string {
 	return fmt.Sprintf("Hello %s, It's show time!", name)

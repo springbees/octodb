@@ -94,6 +94,35 @@ func TestPGIntrospection(t *testing.T) {
 	}
 }
 
+// TestPGTableData 验证分页查看表数据(LIMIT 5 应至多 5 行)。
+func TestPGTableData(t *testing.T) {
+	skipIfNoPG(t)
+	ctx := context.Background()
+	conn, err := pgDriver{}.Connect(ctx, testCfg(t))
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer conn.Close(ctx)
+
+	schemas, err := conn.ListSchemas(ctx)
+	if err != nil || len(schemas) == 0 {
+		t.Skip("无 schema,跳过")
+	}
+	tables, err := conn.ListTables(ctx, schemas[0].Name)
+	if err != nil || len(tables) == 0 {
+		t.Skip("无表,跳过")
+	}
+
+	res, err := conn.TableData(ctx, schemas[0].Name, tables[0].Name, 0, 5)
+	if err != nil {
+		t.Fatalf("TableData(%s.%s): %v", schemas[0].Name, tables[0].Name, err)
+	}
+	if res.Count > 5 {
+		t.Errorf("LIMIT 5 应至多 5 行, got %d", res.Count)
+	}
+	t.Logf("%s.%s: %d 行 %d 列 (limit 5)", schemas[0].Name, tables[0].Name, res.Count, len(res.Columns))
+}
+
 func envStr(key, def string) string {
 	if v := os.Getenv(key); v != "" {
 		return v
