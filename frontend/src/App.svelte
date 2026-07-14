@@ -4,12 +4,15 @@
     Connect,
     ConnectByName,
     DeleteConnection,
+    DescribeTable,
     ListConnections,
+    ListSchemas,
+    ListTables,
     RunQuery,
     SaveConnection,
   } from '../wailsjs/go/main/App.js'
 
-  // 连接参数:中性占位符,真实信息(尤其密码)运行时输入,不入源码
+  // 连接表单:占位符,真实信息(尤其密码)运行时输入,不入源码
   let connName = ''
   let host = 'localhost'
   let port = '5432'
@@ -18,20 +21,41 @@
   let password = ''
   let sslMode = 'disable'
 
-  // 默认只读元数据查询
   let sql = 'SELECT version();'
 
   let connected = false
+  let activeName = ''
   let connecting = false
   let running = false
-  let result: any = null // QueryResult
+  let result: any = null
   let errorMsg = ''
   let statusMsg = ''
-  let savedConnections: any[] = [] // SavedConnection[](无密码)
+  let savedConnections: any[] = []
+
+  // 树状态(懒加载 + 展开)
+  let schemas: any[] = []
+  let schemasLoaded = false
+  let expandedSchemas = new Set<string>()
+  let tablesBySchema: Record<string, any[]> = {}
+  let expandedTables = new Set<string>()
+  let columnsByKey: Record<string, any[]> = {}
 
   onMount(loadConnections)
 
-  async function loadConnections(): Promise<void> {
+  function cfg() {
+    return { host, port: Number(port), database, user, password, sslMode }
+  }
+
+  function resetTree() {
+    schemas = []
+    schemasLoaded = false
+    expandedSchemas = new Set()
+    tablesBySchema = {}
+    expandedTables = new Set()
+    columnsByKey = {}
+  }
+
+  async function loadConnections() {
     try {
       savedConnections = await ListConnections()
     } catch (e: any) {
@@ -39,18 +63,26 @@
     }
   }
 
-  function currentCfg() {
-    return { host, port: Number(port), database, user, password, sslMode }
+  async function loadSchemas() {
+    try {
+      schemas = await ListSchemas()
+      schemasLoaded = true
+    } catch (e: any) {
+      errorMsg = '加载 schema 失败: ' + String(e?.message ?? e)
+    }
   }
 
-  async function connect(): Promise<void> {
+  async function connect() {
     connecting = true
     errorMsg = ''
     statusMsg = ''
     try {
-      await Connect(currentCfg())
+      await Connect(cfg())
       connected = true
-      statusMsg = `已连接 ${user}@${host}:${port}/${database}`
+      activeName = connName || `${user}@${host}`
+      statusMsg = `已连接 ${activeName}`
+      resetTree()
+      await loadSchemas()
     } catch (e: any) {
       connected = false
       errorMsg = String(e?.message ?? e)
@@ -59,14 +91,17 @@
     }
   }
 
-  async function connectByName(name: string): Promise<void> {
+  async function connectByName(name: string) {
     connecting = true
     errorMsg = ''
     statusMsg = ''
     try {
       await ConnectByName(name)
       connected = true
+      activeName = name
       statusMsg = `已连接 [${name}]`
+      resetTree()
+      await loadSchemas()
     } catch (e: any) {
       connected = false
       errorMsg = String(e?.message ?? e)
@@ -75,7 +110,44 @@
     }
   }
 
-  async function save(): Promise<void> {
+  async function toggleSchema(name: string) {
+    if (expandedSchemas.has(name)) {
+      expandedSchemas.delete(name)
+      expandedSchemas = new Set(expandedSchemas)
+      return
+    }
+    if (!tablesBySchema[name]) {
+      try {
+        tablesBySchema[name] = await ListTables(name)
+      } catch (e: any) {
+        errorMsg = '加载表失败: ' + String(e?.message ?? e)
+        return
+      }
+    }
+    expandedSchemas.add(name)
+    expandedSchemas = new Set(expandedSchemas)
+  }
+
+  async function toggleTable(schema: string, table: string) {
+    const key = `${schema}.${table}`
+    if (expandedTables.has(key)) {
+      expandedTables.delete(key)
+      expandedTables = new Set(expandedTables)
+      return
+    }
+    if (!columnsByKey[key]) {
+      try {
+        columnsByKey[key] = await DescribeTable(schema, table)
+      } catch (e: any) {
+        errorMsg = '加载列失败: ' + String(e?.message ?? e)
+        return
+      }
+    }
+    expandedTables.add(key)
+    expandedTables = new Set(expandedTables)
+  }
+
+  async function save() {
     errorMsg = ''
     statusMsg = ''
     if (!connName) {
@@ -83,7 +155,7 @@
       return
     }
     try {
-      await SaveConnection(connName, currentCfg())
+      await SaveConnection(connName, cfg())
       statusMsg = `已保存连接 [${connName}]`
       await loadConnections()
     } catch (e: any) {
@@ -91,7 +163,7 @@
     }
   }
 
-  async function remove(name: string): Promise<void> {
+  async function remove(name: string) {
     errorMsg = ''
     statusMsg = ''
     try {
@@ -103,7 +175,7 @@
     }
   }
 
-  async function run(): Promise<void> {
+  async function run() {
     running = true
     errorMsg = ''
     result = null
@@ -117,110 +189,171 @@
   }
 </script>
 
-<main>
-  <h1>octodb · PostgreSQL <span class="tag">只读</span></h1>
-
-  {#if savedConnections.length}
-    <section class="list">
-      <div class="list-title">已保存连接</div>
-      <ul>
+<div class="layout">
+  <aside class="sidebar">
+    <div class="side-title">连接</div>
+    {#if savedConnections.length}
+      <ul class="conns">
         {#each savedConnections as c}
-          <li>
-            <button class="link" on:click={() => connectByName(c.name)} disabled={connecting}>
-              {c.name} <span class="muted">{c.user}@{c.host}:{c.port}/{c.database}</span>
+          <li class:active={activeName === c.name}>
+            <button class="node" on:click={() => connectByName(c.name)} disabled={connecting}>
+              {c.name}
             </button>
             <button class="del" on:click={() => remove(c.name)} title="删除">✕</button>
           </li>
         {/each}
       </ul>
-    </section>
-  {/if}
+    {:else}
+      <div class="hint">无已保存连接</div>
+    {/if}
 
-  <section class="conn">
-    <label class="field">名称<input bind:value={connName} placeholder="my-pg" /></label>
-    <label class="field">Host<input bind:value={host} /></label>
-    <label class="field">Port<input bind:value={port} /></label>
-    <label class="field">Database<input bind:value={database} /></label>
-    <label class="field">User<input bind:value={user} /></label>
-    <label class="field">Password
-      <input type="password" bind:value={password} placeholder="运行时粘贴,不入源码" />
-    </label>
-    <label class="field">SSLMode<input bind:value={sslMode} /></label>
-    <div class="conn-actions">
-      <button class="btn" on:click={connect} disabled={connecting}>
-        {connecting ? '连接中…' : connected ? '重连' : 'Connect'}
-      </button>
-      <button class="btn btn-sec" on:click={save}>Save</button>
-    </div>
-  </section>
-
-  {#if statusMsg}
-    <div class="status">✅ {statusMsg}</div>
-  {/if}
-  {#if errorMsg}
-    <div class="error">❌ {errorMsg}</div>
-  {/if}
-
-  <section class="sql">
-    <textarea bind:value={sql} rows="3"></textarea>
-    <button class="btn" on:click={run} disabled={!connected || running}>
-      {running ? '执行中…' : 'Run'}
-    </button>
-  </section>
-
-  {#if result}
-    <div class="meta">{result.count} 行 · 耗时 {result.elapsed}</div>
-    <table>
-      <thead>
-        <tr>{#each result.columns as c}<th>{c}</th>{/each}</tr>
-      </thead>
-      <tbody>
-        {#each result.rows as row}
-          <tr>{#each row as cell}<td>{cell ?? 'NULL'}</td>{/each}</tr>
+    {#if connected && schemasLoaded}
+      <div class="side-title">Schema</div>
+      <ul class="tree">
+        {#each schemas as s}
+          <li>
+            <button class="node" on:click={() => toggleSchema(s.name)}>
+              <span class="caret">{expandedSchemas.has(s.name) ? '▼' : '▶'}</span>{s.name}
+            </button>
+            {#if expandedSchemas.has(s.name) && tablesBySchema[s.name]}
+              <ul>
+                {#each tablesBySchema[s.name] as t}
+                  {@const tkey = `${s.name}.${t.name}`}
+                  <li>
+                    <button class="node" on:click={() => toggleTable(s.name, t.name)}>
+                      <span class="caret">{expandedTables.has(tkey) ? '▼' : '▶'}</span>{t.name}
+                      {#if t.type === 'VIEW'}<span class="muted">view</span>{/if}
+                    </button>
+                    {#if expandedTables.has(tkey) && columnsByKey[tkey]}
+                      <ul>
+                        {#each columnsByKey[tkey] as col}
+                          <li class="col">
+                            <span class="col-name">{col.name}</span>
+                            <span class="dtype">{col.dataType}</span>
+                            {#if !col.nullable}<span class="muted">NN</span>{/if}
+                          </li>
+                        {/each}
+                      </ul>
+                    {/if}
+                  </li>
+                {/each}
+              </ul>
+            {/if}
+          </li>
         {/each}
-      </tbody>
-    </table>
-  {/if}
-</main>
+      </ul>
+    {/if}
+  </aside>
+
+  <main class="content">
+    <h1>octodb · PostgreSQL <span class="tag">只读</span></h1>
+
+    <section class="conn">
+      <label class="field">名称<input bind:value={connName} placeholder="my-pg" /></label>
+      <label class="field">Host<input bind:value={host} /></label>
+      <label class="field">Port<input bind:value={port} /></label>
+      <label class="field">Database<input bind:value={database} /></label>
+      <label class="field">User<input bind:value={user} /></label>
+      <label class="field">Password
+        <input type="password" bind:value={password} placeholder="运行时粘贴" />
+      </label>
+      <label class="field">SSLMode<input bind:value={sslMode} /></label>
+      <div class="conn-actions">
+        <button class="btn" on:click={connect} disabled={connecting}>
+          {connecting ? '连接中…' : connected ? '重连' : 'Connect'}
+        </button>
+        <button class="btn btn-sec" on:click={save}>Save</button>
+      </div>
+    </section>
+
+    {#if statusMsg}<div class="status">✅ {statusMsg}</div>{/if}
+    {#if errorMsg}<div class="error">❌ {errorMsg}</div>{/if}
+
+    <section class="sql">
+      <textarea bind:value={sql} rows="3"></textarea>
+      <button class="btn" on:click={run} disabled={!connected || running}>
+        {running ? '执行中…' : 'Run'}
+      </button>
+    </section>
+
+    {#if result}
+      <div class="meta">{result.count} 行 · 耗时 {result.elapsed}</div>
+      <table>
+        <thead>
+          <tr>{#each result.columns as c}<th>{c}</th>{/each}</tr>
+        </thead>
+        <tbody>
+          {#each result.rows as row}
+            <tr>{#each row as cell}<td>{cell ?? 'NULL'}</td>{/each}</tr>
+          {/each}
+        </tbody>
+      </table>
+    {/if}
+  </main>
+</div>
 
 <style>
   :global(body) {
+    margin: 0;
     font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
     background: #fafafa;
     color: #222;
   }
-  main { max-width: 760px; margin: 0 auto; padding: 20px; }
-  h1 { font-size: 18px; font-weight: 600; }
+  .layout {
+    display: grid;
+    grid-template-columns: 240px 1fr;
+    height: 100vh;
+  }
+  .sidebar {
+    border-right: 1px solid #e5e7eb;
+    background: #fff;
+    overflow-y: auto;
+    padding: 12px;
+  }
+  .content {
+    overflow-y: auto;
+    padding: 20px;
+  }
+  h1 { font-size: 18px; font-weight: 600; margin: 0 0 12px; }
   .tag {
     font-size: 11px; color: #fff; background: #3b82f6;
     padding: 2px 6px; border-radius: 3px; vertical-align: middle;
   }
-  .list {
-    margin: 12px 0; padding: 10px 12px; background: #fff;
-    border: 1px solid #e5e7eb; border-radius: 6px;
+  .side-title {
+    font-size: 11px; color: #6b7280; text-transform: uppercase;
+    letter-spacing: 0.5px; margin: 8px 0 4px;
   }
-  .list-title { font-size: 11px; color: #6b7280; margin-bottom: 6px; }
-  .list ul { list-style: none; padding: 0; margin: 0; }
-  .list li {
+  ul { list-style: none; padding: 0; margin: 0; }
+  .conns li {
     display: flex; align-items: center; justify-content: space-between;
-    padding: 4px 0; border-bottom: 1px solid #f3f4f6;
+    padding: 3px 4px; border-radius: 3px;
   }
-  .list li:last-child { border-bottom: none; }
-  .link {
+  .conns li.active { background: #eff6ff; }
+  .tree ul { padding-left: 14px; }
+  .node {
     flex: 1; text-align: left; background: none; border: none; cursor: pointer;
-    font-size: 13px; color: #2563eb; padding: 4px 0;
+    font-size: 13px; color: #374151; padding: 3px 4px; border-radius: 3px;
+    display: flex; align-items: center; gap: 4px;
   }
-  .link:hover { text-decoration: underline; }
-  .link:disabled { color: #9ca3af; cursor: default; }
-  .muted { color: #9ca3af; font-size: 11px; margin-left: 6px; }
+  .node:hover { background: #f3f4f6; }
+  .node:disabled { color: #9ca3af; cursor: default; }
+  .caret { width: 10px; color: #9ca3af; font-size: 9px; }
+  .col {
+    display: flex; gap: 6px; padding: 2px 4px 2px 28px;
+    font-size: 12px; color: #6b7280;
+  }
+  .col-name { color: #374151; }
+  .dtype { color: #9ca3af; font-family: monospace; }
+  .muted { color: #9ca3af; font-size: 10px; }
   .del {
     background: none; border: none; cursor: pointer; color: #9ca3af;
-    font-size: 13px; padding: 4px 6px; border-radius: 3px;
+    font-size: 12px; padding: 2px 4px; border-radius: 3px;
   }
   .del:hover { color: #b91c1c; background: #fef2f2; }
+  .hint { font-size: 12px; color: #9ca3af; padding: 4px; }
   .conn {
     display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px;
-    margin: 16px 0; padding: 12px; background: #fff;
+    margin: 12px 0; padding: 12px; background: #fff;
     border: 1px solid #e5e7eb; border-radius: 6px;
   }
   .field {
