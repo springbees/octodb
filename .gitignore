@@ -1,0 +1,7 @@
+build/bin
+node_modules
+frontend/dist
+
+# IDE / OS 杂项
+.idea/
+.DS_Store
