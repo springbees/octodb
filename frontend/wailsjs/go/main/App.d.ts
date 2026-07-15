@@ -10,6 +10,8 @@ export function DeleteConnection(arg1:string):Promise<void>;
 
 export function DescribeTable(arg1:string,arg2:string):Promise<Array<main.Column>>;
 
+export function Disconnect():Promise<void>;
+
 export function Greet(arg1:string):Promise<string>;
 
 export function ListConnections():Promise<Array<main.SavedConnection>>;

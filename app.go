@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 )
 
 // App 是 Wails 绑定到前端的根对象。
 // 持有 wails ctx、驱动注册表、当前活跃连接、连接配置存储。
 type App struct {
+	mu      sync.Mutex         // 保护 active:单连接同一时刻只允许一个查询,避免 pgx 并发 "conn busy"
 	ctx     context.Context
 	drivers map[string]Driver  // 驱动注册表:"postgresql" → pgDriver{}
 	active  Connection         // 当前活跃连接(单;路线甲:一次激活一个)
@@ -32,6 +34,13 @@ func (a *App) startup(ctx context.Context) {
 
 // Connect 按完整配置(含密码)直接连接,设为活跃。用于"手动填表单连接"。
 func (a *App) Connect(cfg ConnConfig) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.connectLocked(cfg)
+}
+
+// connectLocked 连接逻辑(调用方已持锁,避免 Connect/ConnectByName 重入死锁)。
+func (a *App) connectLocked(cfg ConnConfig) error {
 	d, ok := a.drivers["postgresql"]
 	if !ok {
 		return errors.New("未找到 postgresql 驱动")
@@ -48,8 +57,10 @@ func (a *App) Connect(cfg ConnConfig) error {
 	return nil
 }
 
-// ConnectByName 按已保存的连接名连接:取配置 + keyring 密码,再 Connect。
+// ConnectByName 按已保存的连接名连接:取配置 + keyring 密码,再连接。
 func (a *App) ConnectByName(name string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	conns, err := a.store.Load()
 	if err != nil {
 		return err
@@ -68,7 +79,7 @@ func (a *App) ConnectByName(name string) error {
 	if err != nil {
 		return err
 	}
-	return a.Connect(ConnConfig{
+	return a.connectLocked(ConnConfig{
 		Host:     saved.Host,
 		Port:     saved.Port,
 		Database: saved.Database,
@@ -104,8 +115,25 @@ func (a *App) DeleteConnection(name string) error {
 	return a.store.Delete(name)
 }
 
+// Disconnect 关闭当前活跃连接(不删除配置)。无活跃连接时安全无操作。
+func (a *App) Disconnect() error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.active != nil {
+		_ = a.active.Close(a.ctx)
+		a.active = nil
+	}
+	return nil
+}
+
+// 以下查询方法都在当前活跃连接上执行。
+// 单连接模型:同一时刻只允许一个查询,用 a.mu 串行化,避免 pgx 并发 "conn busy"
+// (也兜底前端快速连点两张表等并发场景)。
+
 // RunQuery 在当前活跃连接上执行 SQL。未连接则报错。
 func (a *App) RunQuery(sqlText string) (QueryResult, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	if a.active == nil {
 		return QueryResult{}, errors.New("尚未连接,请先 Connect")
 	}
@@ -114,6 +142,8 @@ func (a *App) RunQuery(sqlText string) (QueryResult, error) {
 
 // ListSchemas 列出当前连接的用户 schema。
 func (a *App) ListSchemas() ([]Schema, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	if a.active == nil {
 		return nil, errors.New("尚未连接,请先 Connect")
 	}
@@ -122,6 +152,8 @@ func (a *App) ListSchemas() ([]Schema, error) {
 
 // ListTables 列出某 schema 下的表/视图。
 func (a *App) ListTables(schema string) ([]Table, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	if a.active == nil {
 		return nil, errors.New("尚未连接,请先 Connect")
 	}
@@ -130,6 +162,8 @@ func (a *App) ListTables(schema string) ([]Table, error) {
 
 // DescribeTable 列出某表的列。
 func (a *App) DescribeTable(schema, table string) ([]Column, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	if a.active == nil {
 		return nil, errors.New("尚未连接,请先 Connect")
 	}
@@ -138,6 +172,8 @@ func (a *App) DescribeTable(schema, table string) ([]Column, error) {
 
 // TableData 分页查看某表数据(offset 从 0 起)。
 func (a *App) TableData(schema, table string, offset, limit int) (QueryResult, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	if a.active == nil {
 		return QueryResult{}, errors.New("尚未连接,请先 Connect")
 	}

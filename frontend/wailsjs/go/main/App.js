@@ -18,6 +18,10 @@ export function DescribeTable(arg1, arg2) {
   return window['go']['main']['App']['DescribeTable'](arg1, arg2);
 }
 
+export function Disconnect() {
+  return window['go']['main']['App']['Disconnect']();
+}
+
 export function Greet(arg1) {
   return window['go']['main']['App']['Greet'](arg1);
 }
