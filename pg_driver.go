@@ -56,22 +56,34 @@ func (c *pgConn) RunQuery(ctx context.Context, sql string) (QueryResult, error) 
 	}
 
 	data := [][]interface{}{}
+	truncated := false
 	for rows.Next() {
 		vals, err := rows.Values()
 		if err != nil {
 			return QueryResult{}, fmt.Errorf("读取行失败: %w", err)
 		}
 		data = append(data, vals)
+		// 主动检查取消:大数据量快速返回时 pgx 不保证每行间检查 ctx,
+		// 显式检查让 CancelQuery 能在行之间即时中断(否则终止按钮无效果)。
+		if ctx.Err() != nil {
+			return QueryResult{}, fmt.Errorf("查询已取消: %w", ctx.Err())
+		}
+		// 结果行数上限:防超大结果撑爆内存 / 卡死前端渲染
+		if len(data) >= MaxResultRows {
+			truncated = true
+			break
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return QueryResult{}, err
 	}
 
 	return QueryResult{
-		Columns: cols,
-		Rows:    data,
-		Count:   len(data),
-		Elapsed: elapsed(start),
+		Columns:   cols,
+		Rows:      data,
+		Count:     len(data),
+		Elapsed:   elapsed(start),
+		Truncated: truncated,
 	}, nil
 }
 
@@ -139,15 +151,56 @@ func (c *pgConn) DescribeTable(ctx context.Context, schema, table string) ([]Col
 	return out, rows.Err()
 }
 
+// DescribeSchema 一次性返回所有用户表及其列名(供 SQL 编辑器补全)。
+// 单条 information_schema.columns 查询,按 (schema, table) 聚合;结果按 schema/table/ordinal
+// 排序,顺序聚合即可,避免逐表 DescribeTable 的 N×M 调用。
+func (c *pgConn) DescribeSchema(ctx context.Context) ([]TableColumns, error) {
+	rows, err := c.conn.Query(ctx, `
+		SELECT table_schema, table_name, column_name FROM information_schema.columns
+		WHERE table_schema NOT IN ('pg_catalog', 'information_schema')
+		  AND table_schema NOT LIKE 'pg_toast%'
+		ORDER BY table_schema, table_name, ordinal_position`)
+	if err != nil {
+		return nil, fmt.Errorf("查询 schema 列失败: %w", err)
+	}
+	defer rows.Close()
+	var out []TableColumns
+	idx := map[string]int{} // "schema.table" → out 下标
+	for rows.Next() {
+		var schema, table, col string
+		if err := rows.Scan(&schema, &table, &col); err != nil {
+			return nil, fmt.Errorf("读取列失败: %w", err)
+		}
+		k := schema + "." + table
+		i, ok := idx[k]
+		if !ok {
+			i = len(out)
+			idx[k] = i
+			out = append(out, TableColumns{Schema: schema, Table: table})
+		}
+		out[i].Columns = append(out[i].Columns, col)
+	}
+	return out, rows.Err()
+}
+
+// UseSchema 设置 PG 的 search_path,使后续无限定名的表名解析到该 schema(按库隔离)。
+func (c *pgConn) UseSchema(ctx context.Context, schema string) error {
+	if _, err := c.conn.Exec(ctx, fmt.Sprintf("SET search_path TO %s", quotePGIdent(schema))); err != nil {
+		return fmt.Errorf("切换 schema 失败: %w", err)
+	}
+	return nil
+}
+
 // TableData 分页查看表数据(LIMIT/OFFSET)。表/Schema 名做标识符转义防注入。
 func (c *pgConn) TableData(ctx context.Context, schema, table string, offset, limit int) (QueryResult, error) {
 	q := fmt.Sprintf("SELECT * FROM %s.%s LIMIT %d OFFSET %d",
-		quoteIdent(schema), quoteIdent(table), limit, offset)
+		quotePGIdent(schema), quotePGIdent(table), limit, offset)
 	return c.RunQuery(ctx, q)
 }
 
-// quoteIdent PG 标识符转义:双引号包裹,内部双引号转义为两个。
-func quoteIdent(s string) string {
+// quotePGIdent PG 标识符转义:双引号包裹,内部双引号转义为两个。
+// 标识符必须转义防注入(per-driver:PG 双引号,MySQL 反引号)。
+func quotePGIdent(s string) string {
 	return `"` + strings.ReplaceAll(s, `"`, `""`) + `"`
 }
 

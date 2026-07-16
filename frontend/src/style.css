@@ -2,6 +2,7 @@ html {
     background-color: rgba(27, 38, 54, 1);
     text-align: center;
     color: white;
+    overflow: hidden;
 }
 
 body {
@@ -23,4 +24,5 @@ body {
 #app {
     height: 100vh;
     text-align: center;
+    overflow: hidden;
 }

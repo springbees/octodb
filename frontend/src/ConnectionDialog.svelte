@@ -17,23 +17,59 @@
     onCancel: () => void
   } = $props()
 
-  // 弹窗表单本地状态(7 个字段,与原常驻表单一致)。
+  // 数据库类型 → 连接参数默认值表(DBeaver 式:切库类型时按驱动重置连接参数)
+  const DRIVER_DEFAULTS: Record<
+    string,
+    { port: string; database: string; user: string; sslMode: string }
+  > = {
+    postgresql: { port: '5432', database: 'postgres', user: 'postgres', sslMode: 'disable' },
+    mysql: { port: '3306', database: '', user: 'root', sslMode: 'disable' },
+  }
+
+  // 弹窗表单本地状态(driver + 原 7 个字段)。
   // 本组件由父组件条件渲染控制挂载,每次打开是全新实例,字段取初值一次即可。
   // untrack 一次性读取 props,避免 state_referenced_locally 警告。
+  // edit 模式取 initial 值;new 模式取 postgresql 默认值(向后兼容)。
+  const initDriver = untrack(() =>
+    mode === 'edit' && initial ? initial.driver ?? 'postgresql' : 'postgresql',
+  )
+  const initDefaults = DRIVER_DEFAULTS[initDriver]!
+  let driver = $state(initDriver)
   let name = $state(untrack(() => (mode === 'edit' && initial ? initial.name : '')))
   let host = $state(untrack(() => (mode === 'edit' && initial ? initial.host : 'localhost')))
-  let port = $state(untrack(() => (mode === 'edit' && initial ? String(initial.port) : '5432')))
-  let database = $state(untrack(() => (mode === 'edit' && initial ? initial.database : 'postgres')))
-  let user = $state(untrack(() => (mode === 'edit' && initial ? initial.user : 'postgres')))
+  let port = $state(
+    untrack(() => (mode === 'edit' && initial ? String(initial.port) : initDefaults.port)),
+  )
+  let database = $state(
+    untrack(() => (mode === 'edit' && initial ? initial.database : initDefaults.database)),
+  )
+  let user = $state(
+    untrack(() => (mode === 'edit' && initial ? initial.user : initDefaults.user)),
+  )
   let password = $state('') // 密码永不预填;编辑不改密则留空
-  let sslMode = $state(untrack(() => (mode === 'edit' && initial ? initial.sslMode : 'disable')))
+  let sslMode = $state(
+    untrack(() => (mode === 'edit' && initial ? initial.sslMode : initDefaults.sslMode)),
+  )
 
   let saving = $state(false)
   let errorMsg = $state('')
 
+  // 切换数据库类型:DBeaver 式常见行为——重置连接参数为新驱动的默认值,
+  // 保留 host / name / password(用户手填的不动)。
+  function onDriverChange(e: Event) {
+    driver = (e.currentTarget as HTMLSelectElement).value
+    const d = DRIVER_DEFAULTS[driver]
+    if (!d) return
+    port = d.port
+    database = d.database
+    user = d.user
+    sslMode = d.sslMode
+  }
+
   // 组装 ConnConfig。注意 Port 是数字。
   function cfg(): main.ConnConfig {
     return {
+      driver,
       host,
       port: Number(port),
       database,
@@ -73,6 +109,12 @@
     <div class="dialog-title">{mode === 'edit' ? '编辑连接' : '新建连接'}</div>
 
     <div class="grid">
+      <label class="field field-full">数据库类型
+        <select value={driver} onchange={onDriverChange}>
+          <option value="postgresql">PostgreSQL</option>
+          <option value="mysql">MySQL</option>
+        </select>
+      </label>
       <label class="field">名称
         <input bind:value={name} placeholder="my-pg" />
       </label>
@@ -147,6 +189,19 @@
     gap: 2px;
     font-size: 11px;
     color: #6b7280;
+  }
+  .field-full {
+    grid-column: 1 / -1;
+  }
+  .field select {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 5px 8px;
+    border: 1px solid #d1d5db;
+    border-radius: 4px;
+    font-size: 13px;
+    color: #222;
+    background: #fff;
   }
   .field input {
     width: 100%;

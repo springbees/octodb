@@ -92,6 +92,25 @@ func TestPGIntrospection(t *testing.T) {
 		}
 		t.Logf("%s.%s: %d 列 首列=%s(%s)", schema, tables[0].Name, len(cols), cols[0].Name, cols[0].DataType)
 	}
+
+	// DescribeSchema 批量返回所有用户表+列(供 SQL 编辑器补全),不含系统 schema。
+	allCols, err := conn.DescribeSchema(ctx)
+	if err != nil {
+		t.Fatalf("DescribeSchema: %v", err)
+	}
+	for _, tc := range allCols {
+		if tc.Schema == "pg_catalog" || tc.Schema == "information_schema" {
+			t.Errorf("DescribeSchema 不应含系统 schema %s", tc.Schema)
+		}
+	}
+	if len(tables) > 0 && len(allCols) == 0 {
+		t.Errorf("有表但 DescribeSchema 返回空")
+	}
+	// UseSchema 切作用域应无错误(PG: SET search_path)
+	if err := conn.UseSchema(ctx, schema); err != nil {
+		t.Errorf("UseSchema(%s): %v", schema, err)
+	}
+	t.Logf("DescribeSchema: %d 张表", len(allCols))
 }
 
 // TestPGTableData 验证分页查看表数据(LIMIT 5 应至多 5 行)。

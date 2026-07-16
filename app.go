@@ -15,6 +15,11 @@ type App struct {
 	drivers map[string]Driver  // 驱动注册表:"postgresql" → pgDriver{}
 	active  Connection         // 当前活跃连接(单;路线甲:一次激活一个)
 	store   ConnectionStore    // 连接配置(JSON)+ 密码(keyring)
+
+	// 查询取消:RunQuery 派生可取消 ctx 并存其 cancel;CancelQuery 调用以终止长查询。
+	// 用单独 queryMu 保护(不走 a.mu),否则 CancelQuery 会被正持有 a.mu 的长查询阻塞而死锁。
+	queryMu     sync.Mutex
+	queryCancel context.CancelFunc
 }
 
 // NewApp 创建 App 并注册所有驱动。新增数据库支持时在此注册其 Driver。
@@ -22,6 +27,7 @@ func NewApp() *App {
 	return &App{
 		drivers: map[string]Driver{
 			"postgresql": pgDriver{},
+			"mysql":      mysqlDriver{},
 		},
 		store: ConnectionStore{},
 	}
@@ -40,10 +46,15 @@ func (a *App) Connect(cfg ConnConfig) error {
 }
 
 // connectLocked 连接逻辑(调用方已持锁,避免 Connect/ConnectByName 重入死锁)。
+// 按 cfg.Driver 路由到对应驱动;driver 为空兜底 postgresql(向后兼容)。
 func (a *App) connectLocked(cfg ConnConfig) error {
-	d, ok := a.drivers["postgresql"]
+	driver := cfg.Driver
+	if driver == "" {
+		driver = "postgresql" // 向后兼容:旧前端/旧配置不含 driver 字段
+	}
+	d, ok := a.drivers[driver]
 	if !ok {
-		return errors.New("未找到 postgresql 驱动")
+		return fmt.Errorf("未找到驱动 %q", driver)
 	}
 	conn, err := d.Connect(a.ctx, cfg)
 	if err != nil {
@@ -80,6 +91,7 @@ func (a *App) ConnectByName(name string) error {
 		return err
 	}
 	return a.connectLocked(ConnConfig{
+		Driver:   saved.Driver,
 		Host:     saved.Host,
 		Port:     saved.Port,
 		Database: saved.Database,
@@ -95,13 +107,18 @@ func (a *App) ListConnections() ([]SavedConnection, error) {
 }
 
 // SaveConnection 保存或更新一条连接:配置入 JSON,密码入 keyring。
+// driver 取 cfg.Driver,空则兜底 postgresql(向后兼容)。
 func (a *App) SaveConnection(name string, cfg ConnConfig) error {
 	if name == "" {
 		return errors.New("连接名不能为空")
 	}
+	driver := cfg.Driver
+	if driver == "" {
+		driver = "postgresql"
+	}
 	return a.store.Save(SavedConnection{
 		Name:     name,
-		Driver:   "postgresql",
+		Driver:   driver,
 		Host:     cfg.Host,
 		Port:     cfg.Port,
 		Database: cfg.Database,
@@ -116,7 +133,9 @@ func (a *App) DeleteConnection(name string) error {
 }
 
 // Disconnect 关闭当前活跃连接(不删除配置)。无活跃连接时安全无操作。
+// 先取消正在跑的查询:否则 a.mu 被该查询持有,这里 Lock 会一直阻塞到查询结束。
 func (a *App) Disconnect() error {
+	a.CancelQuery()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.active != nil {
@@ -131,13 +150,48 @@ func (a *App) Disconnect() error {
 // (也兜底前端快速连点两张表等并发场景)。
 
 // RunQuery 在当前活跃连接上执行 SQL。未连接则报错。
+// 用可取消的派生 ctx:CancelQuery 可中断长查询,避免大数据查询卡死整个应用
+// (前端 await 转圈 + 后端 a.mu 被占,其它操作全阻塞)。
 func (a *App) RunQuery(sqlText string) (QueryResult, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.active == nil {
 		return QueryResult{}, errors.New("尚未连接,请先 Connect")
 	}
-	return a.active.RunQuery(a.ctx, sqlText)
+	ctx, cancel := context.WithCancel(a.ctx)
+	a.setQueryCancel(cancel)
+	defer a.clearQueryCancel()
+	res, err := a.active.RunQuery(ctx, sqlText)
+	if ctx.Err() == context.Canceled {
+		// 用户主动终止:返回友好提示,而非底层 "context canceled"
+		return QueryResult{}, errors.New("查询已取消")
+	}
+	return res, err
+}
+
+// CancelQuery 终止当前正在执行的查询(若有)。
+// 只取 queryMu(不取 a.mu),故能打断正持有 a.mu 的长查询,让 RunQuery 的 rows 循环提前返回。
+func (a *App) CancelQuery() error {
+	a.queryMu.Lock()
+	c := a.queryCancel
+	a.queryCancel = nil
+	a.queryMu.Unlock()
+	if c != nil {
+		c()
+	}
+	return nil
+}
+
+// setQueryCancel / clearQueryCancel 在 queryMu 保护下存/清当前查询的取消函数。
+func (a *App) setQueryCancel(c context.CancelFunc) {
+	a.queryMu.Lock()
+	a.queryCancel = c
+	a.queryMu.Unlock()
+}
+func (a *App) clearQueryCancel() {
+	a.queryMu.Lock()
+	a.queryCancel = nil
+	a.queryMu.Unlock()
 }
 
 // ListSchemas 列出当前连接的用户 schema。
@@ -168,6 +222,26 @@ func (a *App) DescribeTable(schema, table string) ([]Column, error) {
 		return nil, errors.New("尚未连接,请先 Connect")
 	}
 	return a.active.DescribeTable(a.ctx, schema, table)
+}
+
+// DescribeSchema 一次性返回当前连接所有用户表及其列名(供前端 SQL 编辑器补全)。
+func (a *App) DescribeSchema() ([]TableColumns, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.active == nil {
+		return nil, errors.New("尚未连接,请先 Connect")
+	}
+	return a.active.DescribeSchema(a.ctx)
+}
+
+// UseSchema 把当前活跃连接的默认 schema/database 切到指定值(供按库隔离的 console)。
+func (a *App) UseSchema(schema string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.active == nil {
+		return errors.New("尚未连接,请先 Connect")
+	}
+	return a.active.UseSchema(a.ctx, schema)
 }
 
 // TableData 分页查看某表数据(offset 从 0 起)。

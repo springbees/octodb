@@ -1,18 +1,23 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import {
+    CancelQuery,
     ConnectByName,
     DeleteConnection,
     Disconnect,
+    DescribeSchema,
     DescribeTable,
     ListConnections,
     ListSchemas,
     ListTables,
     RunQuery,
     TableData,
+    UseSchema,
   } from '../wailsjs/go/main/App.js'
   import type { main } from '../wailsjs/go/models'
   import ConnectionDialog from './ConnectionDialog.svelte'
+  import QueryEditor from './QueryEditor.svelte'
+  import { WindowFullscreen, WindowUnfullscreen, WindowIsFullscreen } from '../wailsjs/runtime/runtime'
 
   // ===== 全局状态(Svelte 5 runes:用 $state 声明,数组/对象改后整体替换)=====
   // 已保存连接列表(onMount 加载);保存/删除后刷新
@@ -25,21 +30,30 @@
   let errorMsg = $state('')
   let statusMsg = $state('')
 
-  // ===== 树(始终反映 activeConnName;不显示 schema 层,表扁平列出)=====
-  let schemas = $state<main.Schema[]>([]) // 内部用:遍历各 schema 取表
+  // ===== 树(始终反映 activeConnName;两层:database/schema → 表,表懒加载)=====
+  let schemas = $state<main.Schema[]>([]) // 第一层:database/schema,连接后立即加载(一条查询)
   let schemasLoaded = $state(false)
-  let tables = $state<{ schema: string; name: string; type: string }[]>([])
+  let tablesBySchema = $state<Record<string, main.Table[]>>({}) // 第二层:表,展开 schema 时懒加载
+  let expandedSchemas = $state<Set<string>>(new Set()) // 已展开的 schema(database)
+  let schemaLoading = $state<Set<string>>(new Set()) // 正在加载表的 schema(转圈用)
+  let expandedConns = $state<Set<string>>(new Set()) // 树展开的连接(活跃连接可收起而不断开)
+  let sqlSchema = $state<Record<string, Record<string, string[]>>>({}) // SQL 编辑器补全:schema→(表名→列名),按库隔离补全
 
   // ===== 工作区标签(数据模型见 PRD)=====
   // console=SQL+结果;data=数据/结构切换。connName 决定执行/重连目标。
+  // console 的一次查询结果(每次执行新增一个,多条用底部子标签切换,不覆盖)。
+  type ResultEntry = { id: string; result: main.QueryResult }
+
   type Tab =
     | {
         id: string
         type: 'console'
         connName: string
+        schema: string
         title: string
         sql: string
-        result: main.QueryResult | null
+        results: ResultEntry[]
+        activeResultId: string
         running?: boolean
       }
     | {
@@ -62,10 +76,46 @@
   // 当前激活标签对象(派生,只读)
   let activeTab = $derived(tabs.find((t) => t.id === activeTabId))
 
+  // 活跃连接的驱动标签(PostgreSQL / MySQL),用于顶栏连接指示。
+  // 从 savedConnections 查 activeConnName 对应的 driver;无活跃连接为空。
+  const DRIVER_LABELS: Record<string, string> = {
+    postgresql: 'PostgreSQL',
+    mysql: 'MySQL',
+  }
+  let activeDriverLabel = $derived(
+    activeConnName
+      ? DRIVER_LABELS[
+          savedConnections.find((c) => c.name === activeConnName)?.driver ?? 'postgresql'
+        ] ?? ''
+      : '',
+  )
+
+  // 按连接名查其驱动(找不到兜底 postgresql)。供 data 标签 DDL 等 per-driver 展示用。
+  function connDriver(name: string): string {
+    return savedConnections.find((c) => c.name === name)?.driver ?? 'postgresql'
+  }
+
   // ===== 连接弹窗状态(父组件条件渲染控制显隐)=====
   let dialogOpen = $state(false)
   let dialogMode = $state<'new' | 'edit'>('new')
   let editingConn = $state<main.SavedConnection | null>(null)
+
+  // 全屏切换(true fullscreen,无标题栏;启动默认是最大化)
+  let isFullscreen = $state(false)
+  async function toggleFullscreen() {
+    try {
+      const fs = await WindowIsFullscreen()
+      if (fs) {
+        WindowUnfullscreen()
+        isFullscreen = false
+      } else {
+        WindowFullscreen()
+        isFullscreen = true
+      }
+    } catch {
+      // 运行时不支持窗口控制时静默忽略(不影响其它功能)
+    }
+  }
 
   const PAGE = 50
 
@@ -83,7 +133,11 @@
   function resetTree() {
     schemas = []
     schemasLoaded = false
-    tables = []
+    tablesBySchema = {}
+    expandedSchemas = new Set()
+    schemaLoading = new Set()
+    expandedConns = new Set()
+    sqlSchema = {}
   }
 
   async function loadSchemas() {
@@ -92,6 +146,23 @@
       schemasLoaded = true
     } catch (e: any) {
       errorMsg = '加载 schema 失败: ' + String(e?.message ?? e)
+    }
+  }
+
+  // 后台拉取该连接所有表+列,供 SQL 编辑器补全(单条 DescribeSchema 查询;不阻塞连接流程)。
+  // 失败仅降级为关键字补全,不影响核心功能。
+  async function loadSqlSchema() {
+    try {
+      const list = await DescribeSchema()
+      // 按 schema 分组:console 绑定到某库时,只补全该库的表(按库隔离补全)。
+      const bySchema: Record<string, Record<string, string[]>> = {}
+      for (const tc of list) {
+        if (!bySchema[tc.schema]) bySchema[tc.schema] = {}
+        bySchema[tc.schema][tc.table] = tc.columns
+      }
+      sqlSchema = bySchema
+    } catch {
+      // 补全 schema 属非关键后台功能:失败则静默降级(仅关键字补全可用,不影响查询/树)。
     }
   }
 
@@ -109,7 +180,8 @@
       statusMsg = `已连接 [${targetName}]`
       resetTree()
       await loadSchemas()
-      await loadAllTables()
+      expandedConns = new Set([targetName]) // 切换连接:展开新连接树(旧连接失活不再显示)
+      void loadSqlSchema() // 后台加载补全 schema(表名/列名),不阻塞连接
     } catch (e: any) {
       errorMsg = String(e?.message ?? e)
     } finally {
@@ -117,19 +189,24 @@
     }
   }
 
-  // 连接后把所有用户 schema 的表扁平加载进 tables(不再按 schema 分层展示)。
-  // 串行 await,避免单连接并发;每个表记住自己的 schema,点开照样能查。
-  async function loadAllTables() {
-    let out: { schema: string; name: string; type: string }[] = []
-    for (const s of schemas) {
-      try {
-        const list = await ListTables(s.name)
-        out = [...out, ...list.map((t) => ({ schema: s.name, name: t.name, type: t.type }))]
-      } catch (e: any) {
-        errorMsg = '加载表失败: ' + String(e?.message ?? e)
-      }
+  // 展开/收起某 schema(database):展开时懒加载该 schema 的表(后端单连接,串行避免并发)。
+  // 已加载过的 schema 不重复请求;收起后再展开沿用缓存。
+  async function toggleSchema(schemaName: string) {
+    if (expandedSchemas.has(schemaName)) {
+      expandedSchemas = new Set([...expandedSchemas].filter((s) => s !== schemaName))
+      return
     }
-    tables = out
+    expandedSchemas = new Set([...expandedSchemas, schemaName])
+    if (tablesBySchema[schemaName]) return // 已缓存(含空数组)
+    schemaLoading = new Set([...schemaLoading, schemaName])
+    try {
+      const list = await ListTables(schemaName)
+      tablesBySchema = { ...tablesBySchema, [schemaName]: list }
+    } catch (e: any) {
+      errorMsg = '加载表失败: ' + String(e?.message ?? e)
+    } finally {
+      schemaLoading = new Set([...schemaLoading].filter((s) => s !== schemaName))
+    }
   }
 
   // ===== 连接弹窗 =====
@@ -205,34 +282,53 @@
 
   // ===== 交互函数(见 PRD)=====
 
-  // 点已保存连接名 → 连上 + 开/聚焦该连接第一个 console
+  // 点已保存连接名 → 连上 + 展开树(查询改由右键库创建,这里不再自动开 console)
   async function openConnection(name: string) {
-    await ensureConnected(name)
-    if (activeConnName !== name) return // 连接失败
-    const connTabs = tabs.filter((t) => t.connName === name && t.type === 'console')
-    if (connTabs.length === 0) {
-      newConsole(name)
-    } else {
-      activeTabId = connTabs[0].id
+    // 已是活跃连接:点击仅切换树展开/收起(不重连)
+    if (activeConnName === name) {
+      expandedConns = expandedConns.has(name)
+        ? new Set([...expandedConns].filter((n) => n !== name))
+        : new Set([...expandedConns, name])
+      return
     }
+    await ensureConnected(name) // 连接 + 展开树
   }
 
-  // 给指定连接建 console(Qn,n 为该连接已有 console 数 +1)
-  // 不传 name 时用 activeConnName;无活跃连接不响应(按钮 disabled 已挡)
-  function newConsole(name?: string) {
-    const connName = name ?? activeConnName
-    if (!connName) return
+  // 给指定连接+库建 console(按库隔离)。标题 conn·schema·Qn。
+  function newConsole(connName: string, schema: string) {
+    // console 必须绑定 (连接, 库):两者缺一不可,否则 UseSchema 会执行空切库报错。
+    if (!connName || !schema) return
     const n = tabs.filter((t) => t.connName === connName && t.type === 'console').length + 1
     const tab: Tab = {
       id: `c${Date.now()}-${n}`,
       type: 'console',
       connName,
-      title: `${connName}·Q${n}`,
-      sql: 'SELECT version();',
-      result: null,
+      schema,
+      title: `${connName}·${schema}·Q${n}`,
+      sql: '',
+      results: [],
+      activeResultId: '',
     }
     tabs = [...tabs, tab]
     activeTabId = tab.id
+  }
+
+  // ===== database 右键菜单(右键库 → 新建查询)=====
+  let contextMenu = $state<{ x: number; y: number; connName: string; schema: string } | null>(null)
+
+  function openSchemaMenu(e: MouseEvent, connName: string, schema: string) {
+    e.preventDefault()
+    contextMenu = { x: e.clientX, y: e.clientY, connName, schema }
+  }
+  function closeContextMenu() {
+    contextMenu = null
+  }
+  // 从右键菜单创建该库的查询 console
+  function newQueryFromMenu() {
+    if (!contextMenu) return
+    const { connName, schema } = contextMenu
+    contextMenu = null
+    newConsole(connName, schema)
   }
 
   // 激活标签:设 activeTabId;若标签绑定别的连接则先重连后端 + 刷新树
@@ -252,7 +348,7 @@
   }
 
   // 运行当前激活 console:先确保后端 active 与该 console 的 connName 一致(不同则重连),
-  // 再 RunQuery,结果写回该 tab.result(Svelte 5 整体替换数组元素触发更新)。
+  // 再 RunQuery。每次执行新增一个结果子标签(不覆盖历史),并聚焦它。
   async function runActiveConsole() {
     const idx = tabs.findIndex((t) => t.id === activeTabId)
     if (idx < 0) return
@@ -264,15 +360,56 @@
     tabs = tabs.map((x, i) => (i === idx ? { ...x, running: true } : x))
     errorMsg = ''
     try {
+      // 切到该 console 绑定的库(按库隔离)
+      await UseSchema(t.schema)
       const result = await RunQuery(t.sql)
+      // 新增结果子标签并聚焦
+      const rid = `r${Date.now()}`
       tabs = tabs.map((x, i) =>
-        i === idx ? { ...(x as typeof t), result, running: false } : x,
+        i === idx
+          ? {
+              ...(x as typeof t),
+              results: [...(x as typeof t).results, { id: rid, result }],
+              activeResultId: rid,
+              running: false,
+            }
+          : x,
       )
     } catch (e: any) {
       errorMsg = String(e?.message ?? e)
-      tabs = tabs.map((x, i) =>
-        i === idx ? { ...(x as typeof t), result: null, running: false } : x,
-      )
+      tabs = tabs.map((x, i) => (i === idx ? { ...(x as typeof t), running: false } : x))
+    }
+  }
+
+  // 切换 console 内的结果子标签
+  function switchResult(tabId: string, resultId: string) {
+    tabs = tabs.map((x) =>
+      x.id === tabId && x.type === 'console' ? { ...x, activeResultId: resultId } : x,
+    )
+  }
+
+  // 关闭一个结果子标签;关的是当前激活的则回退到最后一个
+  function closeResult(tabId: string, resultId: string) {
+    tabs = tabs.map((x) => {
+      if (x.id !== tabId || x.type !== 'console') return x
+      const results = x.results.filter((r) => r.id !== resultId)
+      const activeResultId =
+        x.activeResultId === resultId
+          ? results.length
+            ? results[results.length - 1].id
+            : ''
+          : x.activeResultId
+      return { ...x, results, activeResultId }
+    })
+  }
+
+  // 终止当前正在跑的查询:后端 CancelQuery 取消 RunQuery 的派生 ctx,
+  // RunQuery 随即返回 "查询已取消",runActiveConsole 的 catch 会复位 running。
+  async function cancelActiveConsole() {
+    try {
+      await CancelQuery()
+    } catch (e: any) {
+      errorMsg = '终止失败: ' + String(e?.message ?? e)
     }
   }
 
@@ -343,22 +480,24 @@
     tabs = tabs.map((x) => (x.id === id && x.type === 'data' ? { ...x, view } : x))
   }
 
-  // 标识符转义(双引号包裹,内部双引号转义)—— 拼接 DDL 用
-  function quoteIdent(s: string): string {
-    return '"' + String(s).replace(/"/g, '""') + '"'
+  // 标识符转义(拼 DDL 展示用,按驱动:PG 双引号 / MySQL 反引号)—— 与后端 per-driver 转义一致
+  function quoteIdent(s: string, driver: string): string {
+    const str = String(s)
+    return driver === 'mysql' ? '`' + str.replace(/`/g, '``') + '`' : '"' + str.replace(/"/g, '""') + '"'
   }
 
   // 用列元数据(列名 / 类型 / 可空)重建 CREATE TABLE,紧凑左对齐(不补空格)
   // 注:当前 DescribeTable 只返回这三项,故 DDL 不含 默认值 / 主键 / 约束 / 索引
-  function buildDDL(schema: string, table: string, cols: main.Column[]): string {
+  // 标识符按该连接的驱动转义(PG 双引号 / MySQL 反引号)
+  function buildDDL(schema: string, table: string, cols: main.Column[], driver: string): string {
     if (cols.length === 0) {
-      return `CREATE TABLE ${quoteIdent(schema)}.${quoteIdent(table)} (\n);`
+      return `CREATE TABLE ${quoteIdent(schema, driver)}.${quoteIdent(table, driver)} (\n);`
     }
     const lines = cols.map((col) => {
-      const line = `  ${quoteIdent(col.name)} ${col.dataType}`
+      const line = `  ${quoteIdent(col.name, driver)} ${col.dataType}`
       return col.nullable ? line : `${line} NOT NULL`
     })
-    return `CREATE TABLE ${quoteIdent(schema)}.${quoteIdent(table)} (\n${lines.join(',\n')}\n);`
+    return `CREATE TABLE ${quoteIdent(schema, driver)}.${quoteIdent(table, driver)} (\n${lines.join(',\n')}\n);`
   }
 
   function escapeHtml(s: string): string {
@@ -437,15 +576,13 @@
 </script>
 
 <div class="layout">
-  <!-- 顶栏:品牌 + 当前连接指示 + [+ 查询] -->
+  <!-- 顶栏:品牌 + 当前连接指示(查询改由右键库创建) -->
   <header class="topbar">
     <span class="brand">octodb</span>
-    <span class="conn-indicator">{activeConnName || '未连接'}</span>
-    <button
-      class="btn-newquery"
-      onclick={() => newConsole()}
-      disabled={!activeConnName || connecting}>+ 查询</button
-    >
+    <span class="conn-indicator">{activeConnName ? `${activeDriverLabel} · ${activeConnName}` : '未连接'}</span>
+    <button class="fs-toggle" onclick={toggleFullscreen} title="切换全屏">
+      {isFullscreen ? '退出全屏' : '全屏'}
+    </button>
   </header>
 
   <div class="body">
@@ -459,8 +596,8 @@
           {#each savedConnections as c (c.name)}
             <li class:active={activeConnName === c.name}>
               <div class="conn-row">
-                <span class="caret">{activeConnName === c.name ? '▼' : '▸'}</span>
-                <button class="node name" onclick={() => openConnection(c.name)} disabled={connecting}>
+                <button class="node name" onclick={() => openConnection(c.name)} disabled={connecting} title="连接 / 展开 / 收起">
+                  <span class="caret">{expandedConns.has(c.name) ? '▼' : '▸'}</span>
                   {c.name}
                 </button>
                 {#if activeConnName === c.name}
@@ -469,18 +606,41 @@
                 <button class="del" title="编辑" onclick={() => openDialogEdit(c)}>✎</button>
                 <button class="del" title="删除" onclick={() => remove(c.name)}>✕</button>
               </div>
-              {#if activeConnName === c.name && schemasLoaded}
-                <ul class="tables">
-                  {#each tables as t (t.schema + '.' + t.name)}
+              {#if activeConnName === c.name && expandedConns.has(c.name) && schemasLoaded}
+                <ul class="schemas">
+                  {#each schemas as s (s.name)}
                     <li>
-                      <button class="node tname" onclick={() => openDataTab(t.schema, t.name)} title="查看数据/结构">
-                        {t.name}
-                        {#if t.type === 'VIEW'}<span class="muted">view</span>{/if}
+                      <button
+                        class="node sname"
+                        onclick={() => toggleSchema(s.name)}
+                        oncontextmenu={(e) => openSchemaMenu(e, c.name, s.name)}
+                        title="展开/收起(右键 → 新建查询)"
+                      >
+                        <span class="caret">{expandedSchemas.has(s.name) ? '▼' : '▸'}</span>
+                        {s.name}
                       </button>
+                      {#if expandedSchemas.has(s.name)}
+                        <ul class="tables">
+                          {#if schemaLoading.has(s.name)}
+                            <li class="hint">加载中…</li>
+                          {:else if (tablesBySchema[s.name]?.length ?? 0) === 0}
+                            <li class="hint">无表</li>
+                          {:else}
+                            {#each tablesBySchema[s.name] ?? [] as t (s.name + '.' + t.name)}
+                              <li>
+                                <button class="node tname" onclick={() => openDataTab(s.name, t.name)} title="查看数据/结构">
+                                  {t.name}
+                                  {#if t.type === 'VIEW'}<span class="muted">view</span>{/if}
+                                </button>
+                              </li>
+                            {/each}
+                          {/if}
+                        </ul>
+                      {/if}
                     </li>
                   {/each}
-                  {#if tables.length === 0}
-                    <li class="hint">无表</li>
+                  {#if schemas.length === 0}
+                    <li class="hint">无 database</li>
                   {/if}
                 </ul>
               {/if}
@@ -514,7 +674,7 @@
       <!-- 工作区:按 activeTab 渲染 -->
       {#if !activeTab}
         <!-- 空态提示 -->
-        <div class="empty">选择连接或新建查询</div>
+        <div class="empty">展开连接 → 右键库 → 新建查询</div>
       {:else if activeTab.type === 'console'}
         <!-- console 标签:SQL 编辑器 + Run + 结果(将来抽 QueryEditor.svelte) -->
         {@const ct = activeTab}
@@ -524,37 +684,69 @@
             <button class="btn" onclick={runActiveConsole} disabled={connecting || ct.running}>
               {ct.running ? '执行中…' : '执行 ▶'}
             </button>
+            {#if ct.running}
+              <button class="btn btn-danger" onclick={cancelActiveConsole} title="终止当前查询">
+                终止 ⏹
+              </button>
+            {/if}
             <span class="toolbar-hint">{ct.connName}</span>
           </div>
 
-          <!-- SQL 输入框:纵向加大,撑满上半区 -->
-          <textarea
-            class="sql-input"
-            placeholder="输入 SQL,点「执行 ▶」或 Ctrl/Cmd+Enter 运行"
-            value={ct.sql}
-            oninput={(e) => setConsoleSql(ct.id, e.currentTarget.value)}
-            onkeydown={(e) => {
-              if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-                e.preventDefault()
-                runActiveConsole()
-              }
-            }}
-          ></textarea>
+          <!-- SQL 编辑器:CodeMirror 6,按连接驱动类型补全关键字/表名/列名;Ctrl/Cmd+Enter 运行 -->
+          <div class="sql-input">
+            <QueryEditor
+              sql={ct.sql}
+              driver={connDriver(ct.connName)}
+              tables={sqlSchema[ct.schema] ?? {}}
+              oninput={(v) => setConsoleSql(ct.id, v)}
+              onrun={runActiveConsole}
+            />
+          </div>
 
-          <!-- 结果区:独立滚动,不挤压输入框 -->
-          {#if ct.result}
+          <!-- 结果区:每次查询新增一个结果子标签,可切换、× 关闭,不覆盖历史 -->
+          {#if ct.results.length}
+            {@const active = ct.results.find((r) => r.id === ct.activeResultId) ?? ct.results[ct.results.length - 1]}
             <div class="result-area">
-              <div class="meta">{ct.result.count} 行 · 耗时 {ct.result.elapsed}</div>
-              <table>
-                <thead>
-                  <tr>{#each ct.result.columns as c}<th>{c}</th>{/each}</tr>
-                </thead>
-                <tbody>
-                  {#each ct.result.rows as row}
-                    <tr>{#each row as cell}<td>{cell ?? 'NULL'}</td>{/each}</tr>
-                  {/each}
-                </tbody>
-              </table>
+              <div class="result-tabs">
+                {#each ct.results as r, i (r.id)}
+                  <button
+                    class="result-tab"
+                    class:active={ct.activeResultId === r.id}
+                    onclick={() => switchResult(ct.id, r.id)}
+                    title={r.result.truncated ? '结果已截断(仅前 1000 行)' : `${r.result.count} 行`}
+                  >
+                    R{i + 1}<span class="muted"> · {r.result.count}</span>
+                    <span
+                      class="rtab-close"
+                      role="button"
+                      tabindex="0"
+                      onclick={(e) => {
+                        e.stopPropagation()
+                        closeResult(ct.id, r.id)
+                      }}
+                      onkeydown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault()
+                          e.stopPropagation()
+                          closeResult(ct.id, r.id)
+                        }
+                      }}>×</span>
+                  </button>
+                {/each}
+              </div>
+              {#if active}
+                <div class="meta">{active.result.count} 行 · 耗时 {active.result.elapsed}{#if active.result.truncated} · <span class="warn">结果已截断(仅前 1000 行,更多用 LIMIT/OFFSET)</span>{/if}</div>
+                <table>
+                  <thead>
+                    <tr>{#each active.result.columns as c}<th>{c}</th>{/each}</tr>
+                  </thead>
+                  <tbody>
+                    {#each active.result.rows as row}
+                      <tr>{#each row as cell}<td>{cell ?? 'NULL'}</td>{/each}</tr>
+                    {/each}
+                  </tbody>
+                </table>
+              {/if}
             </div>
           {/if}
         </section>
@@ -609,7 +801,7 @@
             </table>
           {:else if dt.view === 'ddl'}
             <!-- DDL:用 structureCols 重建 CREATE TABLE(列 / 类型 / NOT NULL) -->
-            <pre class="ddl">{@html highlightSQL(buildDDL(dt.schema, dt.table, dt.structureCols))}</pre>
+            <pre class="ddl">{@html highlightSQL(buildDDL(dt.schema, dt.table, dt.structureCols, connDriver(dt.connName)))}</pre>
           {/if}
         </section>
       {/if}
@@ -628,6 +820,25 @@
     onSaved={onConnectionSaved}
     onCancel={closeDialog}
   />
+{/if}
+
+<!-- database 右键菜单:右键库 → 新建查询 -->
+{#if contextMenu}
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <div
+    class="ctx-backdrop"
+    onclick={closeContextMenu}
+    oncontextmenu={(e) => {
+      e.preventDefault()
+      closeContextMenu()
+    }}
+  ></div>
+  <div class="ctx-menu" style="left:{contextMenu.x}px; top:{contextMenu.y}px">
+    <button class="ctx-item" onclick={newQueryFromMenu}>
+      📝 新建查询（{contextMenu.schema}）
+    </button>
+  </div>
 {/if}
 
 <style>
@@ -665,25 +876,19 @@
     font-size: 12px;
     color: #d1d5db;
   }
-  .btn-newquery {
+  .fs-toggle {
     margin-left: auto;
-    padding: 4px 12px;
-    border: none;
-    border-radius: 4px;
-    background: #2563eb;
-    color: #fff;
+    background: none;
+    border: 1px solid transparent;
+    color: #f9fafb;
     font-size: 12px;
     cursor: pointer;
+    padding: 3px 10px;
+    border-radius: 4px;
   }
-  .btn-newquery:hover {
-    background: #1d4ed8;
+  .fs-toggle:hover {
+    background: rgba(255, 255, 255, 0.12);
   }
-  .btn-newquery:disabled {
-    background: #374151;
-    color: #9ca3af;
-    cursor: default;
-  }
-
   /* 侧栏 */
   .sidebar {
     border-right: 1px solid #e5e7eb;
@@ -730,9 +935,16 @@
     align-items: center;
     gap: 2px;
   }
+  .conns .schemas {
+    padding-left: 12px;
+    padding-top: 2px;
+  }
   .conns .tables {
     padding-left: 16px;
     padding-top: 2px;
+  }
+  .node.sname {
+    font-weight: 600;
   }
   .conns .name {
     flex: 1;
@@ -883,18 +1095,58 @@
     min-height: 220px;
     width: 100%;
     box-sizing: border-box;
-    padding: 10px;
-    border: 1px solid #d1d5db;
-    border-radius: 4px;
-    font-family: monospace;
-    font-size: 13px;
-    line-height: 1.5;
-    resize: vertical;
   }
   .result-area {
     flex: 0 1 45%;
     min-height: 80px;
     overflow: auto;
+  }
+  .result-tabs {
+    display: flex;
+    flex: 0 0 auto;
+    gap: 2px;
+    margin-bottom: 8px;
+    border-bottom: 1px solid #e5e7eb;
+  }
+  .result-tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px 10px;
+    border: 1px solid #e5e7eb;
+    border-bottom: none;
+    border-radius: 4px 4px 0 0;
+    background: #f9fafb;
+    cursor: pointer;
+    font-size: 12px;
+    color: #374151;
+    max-width: 200px;
+  }
+  .result-tab.active {
+    background: #2563eb;
+    color: #fff;
+    border-color: #2563eb;
+  }
+  .result-tab.active .muted {
+    color: #dbeafe;
+  }
+  .rtab-close {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 14px;
+    height: 14px;
+    border-radius: 3px;
+    font-size: 13px;
+    line-height: 1;
+    color: #9ca3af;
+  }
+  .result-tab.active .rtab-close {
+    color: #e5e7eb;
+  }
+  .rtab-close:hover {
+    background: rgba(0, 0, 0, 0.08);
+    color: #b91c1c;
   }
   .btn {
     margin-top: 8px;
@@ -909,6 +1161,12 @@
   .btn:disabled {
     background: #9ca3af;
     cursor: default;
+  }
+  .btn-danger {
+    background: #dc2626;
+  }
+  .btn-danger:hover {
+    background: #b91c1c;
   }
   .view-switch {
     margin-left: 12px;
@@ -983,6 +1241,10 @@
     display: flex;
     align-items: center;
   }
+  .warn {
+    color: #b45309;
+    font-weight: 600;
+  }
   .status {
     margin: 0 20px 12px;
     padding: 8px 12px;
@@ -1029,5 +1291,37 @@
   .structure .dtype {
     color: #6b7280;
     font-family: monospace;
+  }
+  /* database 右键菜单 */
+  .ctx-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 1100;
+  }
+  .ctx-menu {
+    position: fixed;
+    z-index: 1101;
+    min-width: 160px;
+    background: #fff;
+    border: 1px solid #d1d5db;
+    border-radius: 6px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.16);
+    padding: 4px;
+  }
+  .ctx-item {
+    display: block;
+    width: 100%;
+    text-align: left;
+    background: none;
+    border: none;
+    border-radius: 4px;
+    padding: 7px 10px;
+    font-size: 13px;
+    color: #374151;
+    cursor: pointer;
+  }
+  .ctx-item:hover {
+    background: #eff6ff;
+    color: #2563eb;
   }
 </style>

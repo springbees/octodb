@@ -17,6 +17,7 @@ export namespace main {
 	    }
 	}
 	export class ConnConfig {
+	    driver: string;
 	    host: string;
 	    port: number;
 	    database: string;
@@ -30,6 +31,7 @@ export namespace main {
 	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.driver = source["driver"];
 	        this.host = source["host"];
 	        this.port = source["port"];
 	        this.database = source["database"];
@@ -43,6 +45,7 @@ export namespace main {
 	    rows: any[][];
 	    count: number;
 	    elapsed: string;
+	    truncated: boolean;
 	
 	    static createFrom(source: any = {}) {
 	        return new QueryResult(source);
@@ -54,6 +57,7 @@ export namespace main {
 	        this.rows = source["rows"];
 	        this.count = source["count"];
 	        this.elapsed = source["elapsed"];
+	        this.truncated = source["truncated"];
 	    }
 	}
 	export class SavedConnection {
@@ -104,6 +108,22 @@ export namespace main {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.name = source["name"];
 	        this.type = source["type"];
+	    }
+	}
+	export class TableColumns {
+	    schema: string;
+	    table: string;
+	    columns: string[];
+	
+	    static createFrom(source: any = {}) {
+	        return new TableColumns(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.schema = source["schema"];
+	        this.table = source["table"];
+	        this.columns = source["columns"];
 	    }
 	}
 
